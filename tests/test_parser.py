@@ -1,7 +1,17 @@
+import asyncio
+from datetime import date
+
 import pandas as pd
 
-from bga_arknova.dashboard import _filter_matchups
+from bga_arknova.dashboard import (
+    _filter_matchups,
+    _load_preferences,
+    _refresh_all_stored_players,
+    _save_preferences,
+)
 from bga_arknova.parser import parse_history_api_row, parse_history_row, parse_replay_payload, performance_rating
+from bga_arknova.scraper import _is_finished_history_row, _request_json_with_retry
+from bga_arknova.seasons import ARENA_SEASONS, season_code_for_date
 
 
 def test_history_row():
@@ -57,4 +67,101 @@ def test_matchup_filters_combine_rating_moves_and_action_state():
         action_filters={"action_animals": "已升级"},
     )
     assert result.table_id.tolist() == [1]
+
+
+def test_ark_nova_arena_season_boundaries():
+    assert len(ARENA_SEASONS) == 14
+    assert season_code_for_date("2023-07-10") is None
+    assert season_code_for_date("2023-07-11") == "S1"
+    assert season_code_for_date("2023-10-09") == "S1"
+    assert season_code_for_date("2023-10-10") == "S2"
+    assert season_code_for_date("2026-07-14") == "S12"
+    assert season_code_for_date("2026-07-15") == "S13"
+    assert season_code_for_date("2026-10-13") == "S14"
+
+
+def test_refresh_all_saved_players_continues_after_failure(monkeypatch, tmp_path):
+    calls = []
+
+    async def fake_scrape(root, player_id, **kwargs):
+        calls.append(player_id)
+        kwargs["progress_callback"]("history", 1, 1, "历史完成")
+        if player_id == 2:
+            raise RuntimeError("测试失败")
+        kwargs["progress_callback"]("tables", 1, 1, "统计完成")
+
+    monkeypatch.setattr("bga_arknova.dashboard.scrape", fake_scrape)
+    players = [
+        {"id": 1, "name": "Alpha", "path": tmp_path / "1.sqlite3"},
+        {"id": 2, "name": "Beta", "path": tmp_path / "2.sqlite3"},
+        {"id": 3, "name": "Gamma", "path": tmp_path / "3.sqlite3"},
+    ]
+    progress = []
+    successes, failures, warnings = asyncio.run(
+        _refresh_all_stored_players(tmp_path, players, lambda current, total, message: progress.append((current, total, message)))
+    )
+    assert calls == [1, 2, 3]
+    assert successes == ["Alpha", "Gamma"]
+    assert len(failures) == 1 and "Beta" in failures[0]
+    assert warnings == []
+    assert progress[-1][0] == 3.0
+
+
+def test_bga_json_request_retries_empty_responses(monkeypatch):
+    class FakeResponse:
+        status = 200
+
+        def __init__(self, body):
+            self.body = body
+
+        async def text(self):
+            return self.body
+
+    class FakeRequest:
+        def __init__(self):
+            self.calls = 0
+
+        async def get(self, url, **kwargs):
+            self.calls += 1
+            body = "" if self.calls < 3 else '{"status": 1, "data": {}}'
+            return FakeResponse(body)
+
+    class FakeContext:
+        def __init__(self):
+            self.request = FakeRequest()
+
+    monkeypatch.setattr("bga_arknova.scraper.random.uniform", lambda *_: 0)
+    context = FakeContext()
+    status, payload = asyncio.run(
+        _request_json_with_retry(context, "https://example.invalid", headers={}, label="test", attempts=3)
+    )
+    assert status == 200
+    assert payload["status"] == 1
+    assert context.request.calls == 3
+
+
+def test_history_filter_skips_live_games_but_keeps_completed_abnormal_endings():
+    assert not _is_finished_history_row({"table_id": 1, "end": "0", "normalend": "0"})
+    assert not _is_finished_history_row({"table_id": 2, "end": None})
+    assert _is_finished_history_row({"table_id": 3, "end": "1794246783", "normalend": "1"})
+    assert _is_finished_history_row({"table_id": 4, "end": "1794246783", "normalend": "0", "concede": "1"})
+
+
+def test_dashboard_preferences_survive_restart(tmp_path):
+    state = {
+        "filter_seasons": ["S12", "S13"],
+        "filter_date_range": (date(2026, 1, 2), date(2026, 11, 3)),
+        "filter_maps": ["Map A"],
+        "filter_window": 45,
+        "chart_moves": False,
+        "unrelated_secret": "must not be persisted",
+    }
+    _save_preferences(tmp_path, state)
+    restored = _load_preferences(tmp_path)
+    assert restored["filter_seasons"] == ["S12", "S13"]
+    assert restored["filter_date_range"] == (date(2026, 1, 2), date(2026, 11, 3))
+    assert restored["filter_maps"] == ["Map A"]
+    assert restored["filter_window"] == 45
+    assert restored["chart_moves"] is False
+    assert "unrelated_secret" not in restored
 

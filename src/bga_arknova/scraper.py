@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
-import re
 import random
+import re
 from pathlib import Path
 from typing import Any, Callable
 
@@ -12,8 +13,55 @@ from playwright.async_api import Page, async_playwright
 from .db import connect, upsert_game
 from .parser import parse_history_api_row
 
-HISTORY_URL = "https://boardgamearena.com/gamestats?player={player_id}&game_id=1741"
+HISTORY_URL = "https://boardgamearena.com/gamestats?player={player_id}&game_id=1741&finished=1"
 ProgressCallback = Callable[[str, int, int, str], None]
+
+
+def _is_finished_history_row(row: dict[str, Any]) -> bool:
+    """A finished BGA table has a positive end timestamp, regardless of how it ended."""
+    try:
+        return int(row.get("end") or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+async def _request_json_with_retry(
+    context,
+    url: str,
+    *,
+    headers: dict[str, str],
+    label: str,
+    semaphore: asyncio.Semaphore | None = None,
+    attempts: int = 5,
+) -> tuple[int, dict[str, Any]]:
+    """Read a BGA JSON endpoint, retrying empty, throttled, and transient responses."""
+    last_error: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            if semaphore is None:
+                response = await context.request.get(url, headers=headers, timeout=60_000)
+            else:
+                async with semaphore:
+                    response = await context.request.get(url, headers=headers, timeout=60_000)
+            body = await response.text()
+            if response.status == 429 or response.status >= 500:
+                raise RuntimeError(f"HTTP {response.status}")
+            if not body.strip():
+                raise RuntimeError(f"HTTP {response.status} returned an empty response")
+            try:
+                payload = json.loads(body)
+            except json.JSONDecodeError as exc:
+                preview = re.sub(r"\s+", " ", body[:120]).strip()
+                raise RuntimeError(f"HTTP {response.status} returned non-JSON data: {preview!r}") from exc
+            if not isinstance(payload, dict):
+                raise RuntimeError(f"HTTP {response.status} returned an unexpected JSON value")
+            return response.status, payload
+        except Exception as exc:
+            last_error = exc
+            if attempt == attempts:
+                break
+            await asyncio.sleep(min(0.5 * (2 ** (attempt - 1)), 6.0) + random.uniform(0.1, 0.5))
+    raise RuntimeError(f"{label} failed after {attempts} attempts: {last_error}")
 
 
 async def _collect_history_rows(
@@ -34,7 +82,7 @@ async def _collect_history_rows(
         "x-requested-with": "XMLHttpRequest",
         "referer": page.url,
     }
-    semaphore = asyncio.Semaphore(max(1, min(workers, 12)))
+    semaphore = asyncio.Semaphore(max(1, min(workers, 8)))
     page_total = math.ceil(expected / 10)
     fetched_pages = 0
     if progress_callback:
@@ -44,20 +92,47 @@ async def _collect_history_rows(
         nonlocal fetched_pages
         url = (
             "https://boardgamearena.com/gamestats/gamestats/getGames.html"
-            f"?player={player_id}&opponent_id=0&game_id=1741&finished=0&page={page_no}&updateStats=0"
+            f"?player={player_id}&opponent_id=0&game_id=1741&finished=1&page={page_no}&updateStats=0"
         )
-        async with semaphore:
-            response = await page.context.request.get(url, headers=headers, timeout=60_000)
-        payload = await response.json()
-        if response.status != 200 or payload.get("status") != 1:
-            raise RuntimeError(f"历史分页 {page_no} 获取失败: HTTP {response.status} / {payload.get('error')}")
-        fetched_pages += 1
-        if progress_callback:
-            progress_callback("history", fetched_pages, page_total, f"历史分页 {fetched_pages}/{page_total}")
-        return payload.get("data", {}).get("tables", [])
+        try:
+            status, payload = await _request_json_with_retry(
+                page.context,
+                url,
+                headers=headers,
+                label=f"历史分页 {page_no}",
+                semaphore=semaphore,
+            )
+            if status != 200 or payload.get("status") != 1:
+                raise RuntimeError(f"历史分页 {page_no} 获取失败: HTTP {status} / {payload.get('error')}")
+            return payload.get("data", {}).get("tables", [])
+        finally:
+            fetched_pages += 1
+            if progress_callback:
+                progress_callback("history", fetched_pages, page_total, f"历史分页 {fetched_pages}/{page_total}")
 
-    pages = await asyncio.gather(*(fetch_page(n) for n in range(1, page_total + 1)))
-    rows = [row for batch in pages for row in batch]
+    results = await asyncio.gather(*(fetch_page(n) for n in range(1, page_total + 1)), return_exceptions=True)
+    pages: list[list[dict[str, Any]]] = []
+    failed_pages: list[str] = []
+    for page_no, result in enumerate(results, start=1):
+        if isinstance(result, BaseException):
+            failed_pages.append(f"{page_no}（{result}）")
+        else:
+            pages.append(result)
+    if failed_pages:
+        message = f"{len(failed_pages)} 个历史分页重试后仍失败：" + "、".join(failed_pages)
+        print(f"警告：{message}")
+        if progress_callback:
+            progress_callback("warning", page_total - len(failed_pages), page_total, message)
+    if not pages:
+        raise RuntimeError("所有历史分页均读取失败，请稍后重试")
+    all_rows = [row for batch in pages for row in batch]
+    rows = [row for row in all_rows if _is_finished_history_row(row)]
+    skipped_unfinished = len(all_rows) - len(rows)
+    if skipped_unfinished:
+        message = f"已跳过 {skipped_unfinished} 局尚未结束的对局"
+        print(message)
+        if progress_callback:
+            progress_callback("warning", len(rows), len(all_rows), message)
     unique = {int(row["table_id"]): row for row in rows}
     if len(unique) != expected:
         difference = expected - len(unique)
@@ -71,14 +146,14 @@ async def _collect_history_rows(
 
 async def _collect_table_stats(context, table_id: int, player_id: int, token: str, referer: str) -> dict[str, Any]:
     url = f"https://boardgamearena.com/table/table/tableinfos.html?id={table_id}"
-    response = await context.request.get(
+    status, payload = await _request_json_with_retry(
+        context,
         url,
         headers={"x-request-token": token, "x-requested-with": "XMLHttpRequest", "referer": referer},
-        timeout=60_000,
+        label=f"对局 #{table_id} 统计资料",
     )
-    payload = await response.json()
-    if response.status != 200 or payload.get("status") != 1:
-        raise RuntimeError(f"HTTP {response.status} / {payload.get('error')}")
+    if status != 200 or payload.get("status") != 1:
+        raise RuntimeError(f"HTTP {status} / {payload.get('error')}")
     data = payload.get("data") or {}
     result = data.get("result") or {}
     stats = ((result.get("stats") or {}).get("player") or {})
