@@ -17,6 +17,33 @@ HISTORY_URL = "https://boardgamearena.com/gamestats?player={player_id}&game_id=1
 ProgressCallback = Callable[[str, int, int, str], None]
 
 
+class BgaLoginRequiredError(RuntimeError):
+    """Raised when a headless scrape cannot continue without interactive login."""
+
+
+async def login_bga(root: Path, player_id: int) -> None:
+    """Open the shared browser profile for interactive BGA login and verify it."""
+    profile = root / "data" / "browser-profile"
+    async with async_playwright() as pw:
+        context = await pw.chromium.launch_persistent_context(
+            profile,
+            headless=False,
+            viewport={"width": 1440, "height": 1000},
+        )
+        try:
+            page = context.pages[0] if context.pages else await context.new_page()
+            target = HISTORY_URL.format(player_id=player_id)
+            await page.goto(target, wait_until="domcontentloaded", timeout=90_000)
+            if "/account" in page.url:
+                await page.wait_for_url(lambda url: "/account" not in str(url), timeout=600_000)
+                await page.goto(target, wait_until="domcontentloaded", timeout=90_000)
+            if "/account" in page.url:
+                raise BgaLoginRequiredError("BGA 登录未完成，请在弹出的窗口中完成登录")
+            await page.wait_for_selector("#gamelist_inner", timeout=90_000)
+        finally:
+            await context.close()
+
+
 def _is_finished_history_row(row: dict[str, Any]) -> bool:
     """A finished BGA table has a positive end timestamp, regardless of how it ended."""
     try:
@@ -222,7 +249,7 @@ async def scrape(
         if "/account" in page.url:
             if headless:
                 await context.close()
-                raise RuntimeError("BGA 登录会话已失效；请先运行 .\\scrape.ps1 并在浏览器中登录一次")
+                raise BgaLoginRequiredError("BGA 登录会话已失效")
             print("请在打开的浏览器中登录 BGA；检测到战绩页后会自动继续。")
             await page.wait_for_url("**/gamestats**", timeout=300_000)
         rows = await _collect_history_rows(page, player_id, workers=max(workers, 8), progress_callback=progress_callback)

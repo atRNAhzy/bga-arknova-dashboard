@@ -6,11 +6,14 @@ import pandas as pd
 from bga_arknova.dashboard import (
     _filter_matchups,
     _load_preferences,
+    _normalize_date_range,
+    _opponent_rating_summary,
     _refresh_all_stored_players,
     _save_preferences,
+    _scrape_with_login_fallback,
 )
 from bga_arknova.parser import parse_history_api_row, parse_history_row, parse_replay_payload, performance_rating
-from bga_arknova.scraper import _is_finished_history_row, _request_json_with_retry
+from bga_arknova.scraper import BgaLoginRequiredError, _is_finished_history_row, _request_json_with_retry
 from bga_arknova.seasons import ARENA_SEASONS, season_code_for_date
 
 
@@ -78,6 +81,8 @@ def test_ark_nova_arena_season_boundaries():
     assert season_code_for_date("2026-07-14") == "S12"
     assert season_code_for_date("2026-07-15") == "S13"
     assert season_code_for_date("2026-10-13") == "S14"
+    assert season_code_for_date("2027-01-11") == "S14"
+    assert season_code_for_date("2027-01-12") is None
 
 
 def test_refresh_all_saved_players_continues_after_failure(monkeypatch, tmp_path):
@@ -140,6 +145,35 @@ def test_bga_json_request_retries_empty_responses(monkeypatch):
     assert context.request.calls == 3
 
 
+def test_dashboard_refresh_opens_login_and_retries(monkeypatch, tmp_path):
+    scrape_calls = []
+    login_calls = []
+    progress = []
+
+    async def fake_scrape(root, player_id, **kwargs):
+        scrape_calls.append((player_id, kwargs["headless"]))
+        if len(scrape_calls) == 1:
+            raise BgaLoginRequiredError("expired")
+        return tmp_path / "player.sqlite3"
+
+    async def fake_login(root, player_id):
+        login_calls.append(player_id)
+
+    monkeypatch.setattr("bga_arknova.dashboard.scrape", fake_scrape)
+    monkeypatch.setattr("bga_arknova.dashboard.login_bga", fake_login)
+    result = asyncio.run(
+        _scrape_with_login_fallback(
+            tmp_path,
+            123,
+            progress_callback=lambda phase, current, total, message: progress.append((phase, current, message)),
+        )
+    )
+    assert result == tmp_path / "player.sqlite3"
+    assert scrape_calls == [(123, True), (123, True)]
+    assert login_calls == [123]
+    assert [item[0] for item in progress] == ["login", "login"]
+
+
 def test_history_filter_skips_live_games_but_keeps_completed_abnormal_endings():
     assert not _is_finished_history_row({"table_id": 1, "end": "0", "normalend": "0"})
     assert not _is_finished_history_row({"table_id": 2, "end": None})
@@ -164,4 +198,24 @@ def test_dashboard_preferences_survive_restart(tmp_path):
     assert restored["filter_window"] == 45
     assert restored["chart_moves"] is False
     assert "unrelated_secret" not in restored
+
+
+def test_date_range_migrates_string_and_partial_values():
+    lower = date(2023, 7, 11)
+    upper = date(2026, 12, 12)
+    assert _normalize_date_range(("2026-12-03",), lower, upper) == (date(2026, 12, 3), upper)
+    assert _normalize_date_range(("2026-01-02", "2026-11-03"), lower, upper) == (
+        date(2026, 1, 2), date(2026, 11, 3)
+    )
+    assert _normalize_date_range("invalid", lower, upper) == (lower, upper)
+
+
+def test_opponent_rating_summary_uses_displayed_bga_bands():
+    games = pd.DataFrame(
+        {"opponent_bga_rating": [99, 100, 150, 199, 200, None], "won": [1, 1, 0, 1, 0, 1]}
+    )
+    summary = _opponent_rating_summary(games)
+    assert summary["对手BGA分段"].tolist() == ["0–99", "100–199", "200–299"]
+    assert summary["对局"].tolist() == [1, 3, 1]
+    assert summary["胜率"].tolist() == [1.0, 2 / 3, 0.0]
 

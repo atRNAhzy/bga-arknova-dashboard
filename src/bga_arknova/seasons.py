@@ -34,7 +34,7 @@ ARENA_SEASONS: tuple[ArenaSeason, ...] = (
     ArenaSeason("S11", 24, date(2026, 1, 13), date(2026, 4, 14)),
     ArenaSeason("S12", 25, date(2026, 4, 14), date(2026, 7, 15)),
     ArenaSeason("S13", 26, date(2026, 7, 15), date(2026, 10, 13)),
-    ArenaSeason("S14", 27, date(2026, 10, 13), None),
+    ArenaSeason("S14", 27, date(2026, 10, 13), date(2027, 1, 12)),
 )
 
 

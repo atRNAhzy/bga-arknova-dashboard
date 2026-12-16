@@ -6,8 +6,9 @@ import math
 import sqlite3
 import tempfile
 from collections.abc import Callable, Mapping
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import plotly.express as px
@@ -15,7 +16,7 @@ import streamlit as st
 
 from .db import connect
 from .parser import performance_rating
-from .scraper import scrape
+from .scraper import BgaLoginRequiredError, login_bga, scrape
 from .seasons import ARENA_SEASONS, season_code_for_date
 
 ACTIONS = {
@@ -29,6 +30,7 @@ ACTIONS = {
 PERSISTED_PREFERENCE_KEYS = (
     "filter_seasons",
     "filter_date_range",
+    "filter_date_follow_latest",
     "filter_rating_mode",
     "filter_use_elo",
     "filter_elo_min",
@@ -38,6 +40,7 @@ PERSISTED_PREFERENCE_KEYS = (
     "filter_axis_mode",
     "filter_window",
     "chart_win_rate",
+    "chart_opponent_elo",
     "chart_map_summary",
     "chart_map_trend",
     "chart_moves",
@@ -60,12 +63,33 @@ def _load_preferences(root: Path) -> dict:
         return {}
     result = {key: payload[key] for key in PERSISTED_PREFERENCE_KEYS if key in payload}
     date_range = result.get("filter_date_range")
-    if isinstance(date_range, list) and len(date_range) == 2:
+    if isinstance(date_range, list) and 1 <= len(date_range) <= 2:
         try:
             result["filter_date_range"] = tuple(date.fromisoformat(value) for value in date_range)
         except (TypeError, ValueError):
             result.pop("filter_date_range", None)
     return result
+
+
+def _normalize_date_range(value, default_start: date, default_end: date) -> tuple[date, date]:
+    """Migrate Streamlit/persisted date values to a safe two-date range."""
+    values = value if isinstance(value, (tuple, list)) else (value,)
+    parsed: list[date] = []
+    for item in values[:2]:
+        if isinstance(item, datetime):
+            parsed.append(item.date())
+        elif isinstance(item, date):
+            parsed.append(item)
+        elif isinstance(item, str):
+            try:
+                parsed.append(date.fromisoformat(item[:10]))
+            except ValueError:
+                pass
+    if not parsed:
+        return default_start, default_end
+    start = parsed[0]
+    end = parsed[1] if len(parsed) > 1 else default_end
+    return (start, end) if start <= end else (end, start)
 
 
 def _save_preferences(root: Path, state: Mapping) -> None:
@@ -95,6 +119,26 @@ def _restore_preferences(root: Path) -> None:
 
 def _rolling(df: pd.DataFrame, col: str, window: int) -> pd.Series:
     return df[col].rolling(window, min_periods=max(3, window // 4)).mean()
+
+
+def _opponent_rating_summary(games: pd.DataFrame, band_size: int = 100) -> pd.DataFrame:
+    """Summarize win rate by fixed BGA-displayed opponent rating bands."""
+    values = games[["opponent_bga_rating", "won"]].copy()
+    values["opponent_bga_rating"] = pd.to_numeric(values["opponent_bga_rating"], errors="coerce")
+    values["won"] = pd.to_numeric(values["won"], errors="coerce")
+    values = values.dropna()
+    if values.empty:
+        return pd.DataFrame(columns=["分段起点", "对手BGA分段", "对局", "胜率", "平均对手BGA分"])
+    values["分段起点"] = (values["opponent_bga_rating"] // band_size).astype(int) * band_size
+    summary = (
+        values.groupby("分段起点", as_index=False)
+        .agg(对局=("won", "size"), 胜率=("won", "mean"), 平均对手BGA分=("opponent_bga_rating", "mean"))
+        .sort_values("分段起点")
+    )
+    summary["对手BGA分段"] = summary["分段起点"].map(
+        lambda start: f"{start}–{start + band_size - 1}"
+    )
+    return summary
 
 
 def _valid_map(value) -> str:
@@ -207,6 +251,21 @@ def _read_games(db: Path) -> pd.DataFrame:
         return pd.read_sql_query("SELECT * FROM games WHERE is_arena=1", con)
 
 
+async def _scrape_with_login_fallback(root: Path, player_id: int, **kwargs) -> Path:
+    """Scrape headlessly, opening an integrated login window only when needed."""
+    progress_callback = kwargs.get("progress_callback")
+    kwargs["headless"] = True
+    try:
+        return await scrape(root, player_id, **kwargs)
+    except BgaLoginRequiredError:
+        if progress_callback:
+            progress_callback("login", 0, 1, "BGA 会话已失效，请在弹出的窗口中登录…")
+        await login_bga(root, player_id)
+        if progress_callback:
+            progress_callback("login", 1, 1, "登录成功，正在继续读取数据…")
+        return await scrape(root, player_id, **kwargs)
+
+
 async def _refresh_all_stored_players(
     root: Path,
     players: list[dict],
@@ -236,13 +295,12 @@ async def _refresh_all_stored_players(
                                   f"[{index + 1}/{total_players}] {player_name}：{message}")
 
         try:
-            await scrape(
+            await _scrape_with_login_fallback(
                 root,
                 player_id,
                 workers=10,
                 delay=0.05,
                 db_path_override=db,
-                headless=True,
                 progress_callback=update_player_progress,
             )
             successes.append(player_name)
@@ -303,6 +361,11 @@ def run(root: Path) -> None:
                 st.error("玩家 ID 必须是正整数。")
                 return
         persist_data = st.toggle("将读取的数据保存到本机", value=True)
+        login_clicked = st.button(
+            "登录 / 更新 BGA 会话",
+            use_container_width=True,
+            help="在面板内打开 BGA 登录窗口；登录完成后会自动保存会话并关闭窗口。",
+        )
         refresh_clicked = st.button("刷新并读取最新数据", type="primary", use_container_width=True)
         refresh_all_clicked = st.button(
             "一键刷新全部已保存玩家",
@@ -312,6 +375,14 @@ def run(root: Path) -> None:
         )
         if stored_players:
             st.caption(f"已保存 {len(stored_players)} 位玩家")
+
+    if login_clicked:
+        try:
+            with st.spinner("请在弹出的浏览器窗口中完成 BGA 登录…"):
+                asyncio.run(login_bga(root, player_id))
+            st.success("BGA 登录会话已更新，之后可直接在面板内刷新数据。")
+        except Exception as exc:
+            st.error(f"登录失败：{exc}")
 
     volatile_key = f"volatile_player_{player_id}"
     if refresh_all_clicked:
@@ -346,6 +417,9 @@ def run(root: Path) -> None:
                         refresh_warnings.append(message)
                         progress.progress(0.2, text=message)
                         return
+                    if phase == "login":
+                        progress.progress(0.05 if current == 0 else 0.1, text=message)
+                        return
                     ratio = (current / total) if total else 1.0
                     overall = ratio * 0.2 if phase == "history" else 0.2 + ratio * 0.8
                     progress.progress(min(max(overall, 0.0), 1.0), text=message)
@@ -353,16 +427,20 @@ def run(root: Path) -> None:
                 if persist_data:
                     db = _db_for_player(root, player_id)
                     db.parent.mkdir(parents=True, exist_ok=True)
-                    asyncio.run(scrape(root, player_id, workers=10, delay=0.05, db_path_override=db, headless=True,
-                                       progress_callback=update_progress))
+                    asyncio.run(_scrape_with_login_fallback(
+                        root, player_id, workers=10, delay=0.05, db_path_override=db,
+                        progress_callback=update_progress,
+                    ))
                     st.session_state.pop(volatile_key, None)
                 else:
                     temp_parent = root / "data" / "session-temp"
                     temp_parent.mkdir(parents=True, exist_ok=True)
                     with tempfile.TemporaryDirectory(dir=temp_parent) as temp_dir:
                         temp_db = Path(temp_dir) / "session.sqlite3"
-                        asyncio.run(scrape(root, player_id, workers=10, delay=0.05, db_path_override=temp_db, headless=True,
-                                           progress_callback=update_progress))
+                        asyncio.run(_scrape_with_login_fallback(
+                            root, player_id, workers=10, delay=0.05, db_path_override=temp_db,
+                            progress_callback=update_progress,
+                        ))
                         st.session_state[volatile_key] = _read_games(temp_db)
                 st.session_state["active_player_id"] = player_id
                 progress.progress(1.0, text="读取完成")
@@ -434,8 +512,20 @@ def run(root: Path) -> None:
                 hide_index=True,
                 use_container_width=True,
             )
-        if "filter_date_range" not in st.session_state:
-            st.session_state["filter_date_range"] = (min_date, max_date)
+        st.session_state.setdefault("filter_date_follow_latest", True)
+        follow_latest = st.toggle(
+            "结束日期跟随今天",
+            key="filter_date_follow_latest",
+            help="开启后，日期范围会自动延长到今天，不会停在上次保存筛选条件的日期。",
+        )
+        today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+        latest_date = max(max_date, today)
+        normalized_dates = _normalize_date_range(
+            st.session_state.get("filter_date_range"), min_date, latest_date
+        )
+        if follow_latest:
+            normalized_dates = (normalized_dates[0], latest_date)
+        st.session_state["filter_date_range"] = normalized_dates
         dates = st.date_input("日期范围", key="filter_date_range")
         rating_mode = st.radio("本人等级筛选口径", ["BGA 显示分", "原始 Elo"], horizontal=True,
                                key="filter_rating_mode",
@@ -489,6 +579,7 @@ def run(root: Path) -> None:
             st.subheader("显示图表")
             st.caption("设置会在切换玩家后保留")
             show_win_rate = st.toggle("胜率趋势", value=True, key="chart_win_rate")
+            show_opponent_elo = st.toggle("对手分段胜率", value=True, key="chart_opponent_elo")
             show_map_summary = st.toggle("地图胜率与表现分", value=True, key="chart_map_summary")
             show_map_trend = st.toggle("地图表现趋势", value=True, key="chart_map_trend")
             show_moves = st.toggle("平均动数", value=True, key="chart_moves")
@@ -511,6 +602,33 @@ def run(root: Path) -> None:
     fig.update_yaxes(tickformat=".0%", range=[0, 1])
     if show_win_rate:
         main_col.plotly_chart(fig, use_container_width=True)
+    if show_opponent_elo:
+        opponent_summary = _opponent_rating_summary(f)
+        main_col.subheader("对战不同 BGA 显示分段对手的胜率")
+        if opponent_summary.empty:
+            main_col.info("当前筛选范围内没有可用的对手 BGA 显示分。")
+        else:
+            opponent_summary["标注"] = opponent_summary.apply(
+                lambda row: f"{row['胜率']:.1%} · {int(row['对局'])}局", axis=1
+            )
+            opponent_fig = px.bar(
+                opponent_summary,
+                x="对手BGA分段",
+                y="胜率",
+                color="对局",
+                text="标注",
+                color_continuous_scale="Blues",
+                hover_data={"平均对手BGA分": ":.0f", "对局": True, "胜率": ":.1%", "标注": False},
+                labels={"对手BGA分段": "对手 BGA 显示分", "对局": "对局数"},
+            )
+            opponent_fig.update_yaxes(tickformat=".0%", range=[0, 1])
+            opponent_fig.update_traces(textposition="outside", cliponaxis=False)
+            opponent_fig.add_hline(
+                y=f.won.mean(), line_dash="dot", line_color="#888",
+                annotation_text=f"筛选范围总胜率 {f.won.mean():.1%}", annotation_position="top left",
+            )
+            opponent_fig.update_layout(coloraxis_colorbar_title="对局数")
+            main_col.plotly_chart(opponent_fig, use_container_width=True)
     map_rows = []
     for name, g in f[f.map_label != "未识别"].groupby("map_label"):
         opp = g.opponent_bga_rating.mean()
