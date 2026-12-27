@@ -435,6 +435,26 @@ def run(root: Path) -> None:
         st.title("已看复盘")
         st.button("重新加载复盘")
 
+        with st.expander("导入独立版复盘笔记"):
+            upload = st.file_uploader("选择插件导出的 JSON 文件", type=["json"])
+            overwrite = st.checkbox("覆盖已有备注和视角", value=False)
+            if st.button("一键导入", disabled=upload is None):
+                from .notebook import import_notes
+                try:
+                    payload = json.loads(upload.getvalue())
+                    entries = payload["entries"]
+                    if payload["format"] != "ark-notes-1" or not isinstance(entries, list) or not entries:
+                        raise ValueError("请选择插件导出的笔记文件")
+                    for entry in entries:
+                        if not str(entry["id"]).isascii() or not str(entry["id"]).isdigit() or not isinstance(entry["notes"], str):
+                            raise ValueError("桌号或备注格式有误")
+                        if not isinstance(entry.get("steps", []), list):
+                            raise ValueError("行动号格式有误")
+                    failures = asyncio.run(import_notes(root, entries, overwrite, st.progress(0.0)))
+                    for failure in failures:
+                        st.warning(failure)
+                except Exception as exc:
+                    st.error(f"导入失败：{exc}")
         frames = []
         for pid, path in [(0, root / "data" / "notebook.sqlite3")] + [(p["id"], p["path"]) for p in stored_players]:
             watched = {tid: note for tid, (flag, note) in _load_reviews(root, pid).items() if flag}

@@ -78,3 +78,46 @@ def serve(root):
     server = ThreadingHTTPServer(("127.0.0.1", 8754), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
+
+
+async def import_notes(root, entries, overwrite, progress):
+    from playwright.async_api import async_playwright
+    from .scraper import _request_json_with_retry
+    import asyncio
+
+    skipped, failed, saved = [], [], 0
+    async with async_playwright() as pw:
+        context = await pw.chromium.launch_persistent_context(root / "data" / "browser-profile", headless=True)
+        try:
+            page = await context.new_page()
+            await page.goto("https://boardgamearena.com/", wait_until="domcontentloaded")
+            token = await page.evaluate("()=>window.bgaConfig?.requestToken")
+            if not token:
+                raise ValueError("请在玩家战绩页更新 BGA 登录会话")
+            for i, item in enumerate(entries):
+                tid = int(item["id"])
+                progress.progress(i/len(entries), text=f"读取复盘 {i+1}/{len(entries)} · #{tid}")
+                try:
+                    with closing(sqlite3.connect(root / "data" / "replay_reviews.sqlite3")) as con:
+                        existing = con.execute("SELECT 1 FROM reviews WHERE table_id=? AND (watched=1 OR notes!='')", (tid,)).fetchone()
+                    if existing and not overwrite:
+                        skipped.append(tid)
+                        continue
+                    status, payload = await _request_json_with_retry(
+                        context, f"https://boardgamearena.com/table/table/tableinfos.html?id={tid}",
+                        headers={"x-request-token":token, "x-requested-with":"XMLHttpRequest",
+                                 "referer":f"https://boardgamearena.com/gamereview?table={tid}"},
+                        label=f"#{tid}")
+                    if status != 200 or payload.get("status") != 1:
+                        raise ValueError("无法读取该桌")
+                    data = payload["data"]
+                    data["outcome"] = (data.get("gameResult") or {}).get("outcome")
+                    save_table(root, tid, data, item["notes"], item.get("perspective"), item.get("steps"))
+                    saved += 1
+                except Exception as exc:
+                    failed.append(f"#{tid} · {exc}")
+                await asyncio.sleep(0.25)
+        finally:
+            await context.close()
+    progress.progress(1.0, text=f"导入 {saved} 局，跳过 {len(skipped)} 局，失败 {len(failed)} 局")
+    return failed
