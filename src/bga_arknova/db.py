@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS games (
   unfinished INTEGER DEFAULT 0,
   map_name TEXT,
   moves INTEGER,
+  starting_position INTEGER,
   replay_url TEXT,
   replay_parsed INTEGER DEFAULT 0,
   action_animals INTEGER,
@@ -55,6 +56,8 @@ def connect(path: Path) -> Iterator[sqlite3.Connection]:
     con.execute("PRAGMA journal_mode=WAL")
     con.executescript(SCHEMA)
     existing = {row[1] for row in con.execute("PRAGMA table_info(games)")}
+    if "starting_position" not in existing:
+        con.execute("ALTER TABLE games ADD COLUMN starting_position INTEGER")
     for column in ("arena_rating_before", "arena_rating_after", "arena_rating_delta"):
         if column not in existing:
             con.execute(f"ALTER TABLE games ADD COLUMN {column} REAL")

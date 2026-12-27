@@ -1,0 +1,47 @@
+{
+  "manifest_version": 3,
+  "name": "方舟复盘笔记",
+  "version": "1.4.0",
+  "permissions": [
+    "storage",
+    "activeTab",
+    "scripting"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*.boardgamearena.com/*"
+      ],
+      "js": [
+        "reader.js"
+      ],
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://*.boardgamearena.com/*"
+      ],
+      "js": [
+        "note.js"
+      ],
+      "world": "ISOLATED"
+    }
+  ],
+  "commands": {
+    "toggle-note": {
+      "suggested_key": {
+        "default": "Alt+Shift+N"
+      },
+      "description": "打开或隐藏记牌本"
+    }
+  },
+  "action": {
+    "default_title": "打开或隐藏记牌本"
+  }
+}

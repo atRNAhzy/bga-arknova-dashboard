@@ -182,9 +182,16 @@ async def _collect_table_stats(context, table_id: int, player_id: int, token: st
     if status != 200 or payload.get("status") != 1:
         raise RuntimeError(f"HTTP {status} / {payload.get('error')}")
     data = payload.get("data") or {}
+    return table_features(data, table_id, player_id)
+
+
+def table_features(data, table_id, player_id):
+    url = f"https://boardgamearena.com/table/table/tableinfos.html?id={table_id}"
     result = data.get("result") or {}
     stats = ((result.get("stats") or {}).get("player") or {})
     pid = str(player_id)
+    if (stats.get("position") or {}).get("values", {}).get(pid) == "*masked*":
+        raise BgaLoginRequiredError("BGA 统计资料需要登录，请更新登录会话后重试")
 
     def value(stat_name: str, *, label: bool = False):
         stat = stats.get(stat_name) or {}
@@ -211,6 +218,7 @@ async def _collect_table_stats(context, table_id: int, player_id: int, token: st
         "opponent_elo": round(opponent_elo, 2) if opponent_elo is not None else None,
         "map_name": value("map", label=True),
         "moves": integer("turns"),
+        "starting_position": integer("position"),
         "action_animals": integer("upgradedActionAnimals"),
         "action_build": integer("upgradedActionBuild"),
         "action_cards": integer("upgradedActionCards"),
@@ -278,7 +286,7 @@ async def scrape(
         with connect(db_path) as con:
             sql = "SELECT table_id FROM games WHERE is_arena=1"
             if not refresh:
-                sql += " AND replay_parsed=0"
+                sql += " AND (replay_parsed=0 OR starting_position IS NULL)"
             sql += " ORDER BY played_at DESC"
             ids = [r[0] for r in con.execute(sql).fetchall()]
         if limit:
@@ -307,6 +315,8 @@ async def scrape(
                     async with write_lock:
                         with connect(db_path) as con:
                             upsert_game(con, features)
+                except BgaLoginRequiredError:
+                    raise
                 except Exception as exc:
                     status = f"{type(exc).__name__}: {exc}"
                 finally:
@@ -319,7 +329,15 @@ async def scrape(
                 if delay > 0:
                     await asyncio.sleep(delay + random.uniform(0, delay))
 
-        await asyncio.gather(*(worker(i + 1) for i in range(max(1, min(workers, 10)))))
+        tasks = [asyncio.create_task(worker(i + 1)) for i in range(max(1, min(workers, 10)))]
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await context.close()
+            raise
         if progress_callback and not ids:
             progress_callback("stats", 0, 0, "没有需要补抓的统计资料")
         await context.close()
